@@ -666,6 +666,14 @@ StatusError:
   }
 }
 
+STATIC
+EFI_STATUS
+VendorWrite (
+  IN EFI_USB_IO_PROTOCOL  *UsbIo,
+  IN UINT16               Value,
+  IN UINT16               Index
+  );
+
 /**
   Internal function that performs a vendor write control transfer to configure
   hardware flow control on the PL2303 device.
