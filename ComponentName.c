@@ -6,7 +6,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
 
 **/
 
-#include "FtdiUsbSerialDriver.h"
+#include "Pl2303UsbSerialDriver.h"
 
 //
 // EFI Component Name Protocol
@@ -30,7 +30,7 @@ GLOBAL_REMOVE_IF_UNREFERENCED EFI_COMPONENT_NAME2_PROTOCOL gUsbSerialComponentNa
 // Driver name string table
 //
 GLOBAL_REMOVE_IF_UNREFERENCED EFI_UNICODE_STRING_TABLE mUsbSerialDriverNameTable[] = {
-  { "eng;en", L"FTDI-232 USB Serial Driver" },
+  { "eng;en", L"Prolific PL2303 USB Serial Driver" },
   { NULL , NULL }
 };
 

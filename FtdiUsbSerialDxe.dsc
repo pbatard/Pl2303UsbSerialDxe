@@ -16,8 +16,8 @@
 ##
 
 [Defines]
-  PLATFORM_NAME                  = FtdiUsbSerialDxePkg
-  PLATFORM_GUID                  = C7B25F37-B1F4-4c46-99CB-3EA7DCF5FCDC
+  PLATFORM_NAME                  = Pl2303UsbSerialDxePkg
+  PLATFORM_GUID                  = 7E4B3F1A-9C28-4D56-BB47-2F15E8A63C09
   PLATFORM_VERSION               = 0.1
   DSC_SPECIFICATION              = 0x00010005
   OUTPUT_DIRECTORY               = Build
@@ -72,4 +72,4 @@
 ###################################################################################################
 
 [Components]
-  FtdiUsbSerialDxe.inf
+  Pl2303UsbSerialDxe.inf

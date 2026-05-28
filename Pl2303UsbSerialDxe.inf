@@ -1,6 +1,6 @@
 ## @file
 #  USB Serial Driver that manages USB Serial device and produces Serial IO
-#  Protocol.
+#  Protocol for Prolific PL2303 USB to Serial adapters.
 #
 #  USB Serial Driver consumes USB I/O Protocol and Device Path Protocol, and
 #  produces Serial IO Protocol on USB Serial devices.
@@ -8,6 +8,7 @@
 #  This module refers to following specifications:
 #  1. UEFI Specification, v2.1
 #
+# Copyright (c) 2026, Pete Batard <pete@akeo.ie>
 # Copyright (c) 2006 - 2018, Intel Corporation. All rights reserved.<BR>
 #
 # SPDX-License-Identifier: BSD-2-Clause-Patent
@@ -16,20 +17,20 @@
 
 [Defines]
   INF_VERSION                    = 0x00010005
-  BASE_NAME                      = FtdiUsbSerialDxe
-  FILE_GUID                      = A8154B55-2021-4D40-AE81-2E23A02dCC46
+  BASE_NAME                      = Pl2303UsbSerialDxe
+  FILE_GUID                      = 3D8A9B2E-4F71-4C85-BE12-7A6F503D1C94
   MODULE_TYPE                    = UEFI_DRIVER
   VERSION_STRING                 = 1.0
-  ENTRY_POINT                    = FtdiUsbSerialEntryPoint
-  UNLOAD_IMAGE                   = FtdiUsbSerialUnload
+  ENTRY_POINT                    = Pl2303UsbSerialEntryPoint
+  UNLOAD_IMAGE                   = Pl2303UsbSerialUnload
 
 #
 #  VALID_ARCHITECTURES           = IA32 X64 EBC
 #
 
 [Sources]
-  FtdiUsbSerialDriver.c
-  FtdiUsbSerialDriver.h
+  Pl2303UsbSerialDriver.c
+  Pl2303UsbSerialDriver.h
   ComponentName.c
 
 [Packages]

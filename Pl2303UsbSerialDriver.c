@@ -153,8 +153,8 @@ UsbSerialDataTransfer (
 /**
   Initiates a read operation on the USB Serial Device.
 
-  Unlike FTDI, the PL2303 does not prepend status bytes to bulk IN data;
-  all bytes returned are raw serial data.
+  The PL2303 returns raw serial data on the bulk IN endpoint with no
+  status prefix bytes.
 
   @param  UsbSerialDevice[in]        Handle to the USB device to read
   @param  BufferSize[in, out]        On input, the size of the Buffer. On output,
@@ -670,6 +670,15 @@ StatusError:
   Internal function that performs a vendor write control transfer to configure
   hardware flow control on the PL2303 device.
 
+  The PL2303 flow control setting lives in bits [7:4] of register 0 (the
+  flow-control register).  This matches the Linux driver:
+    pl2303_update_reg(serial, 0, PL2303_FLOWCTRL_MASK, 0x60)  // RTS/CTS
+    pl2303_update_reg(serial, 0, PL2303_FLOWCTRL_MASK, 0)     // none
+
+  Because the driver initialises register 0 to 0x01 during startup and the
+  upper nibble is not used for anything else at this stage, we write the
+  combined value directly rather than performing a read-modify-write.
+
   @param  UsbIo[in]                  USB I/O Protocol instance pointer
   @param  FlowControlEnable[in]      TRUE to enable RTS/CTS hardware flow
                                      control; FALSE to disable it
@@ -685,36 +694,17 @@ SetFlowControlInternal (
   IN BOOLEAN              FlowControlEnable
   )
 {
-  EFI_STATUS               Status;
-  EFI_USB_DEVICE_REQUEST   DevReq;
-  UINT32                   ReturnValue;
-
   //
-  // Issue a Prolific vendor write request to register PL2303_REG_CONFIG.
-  // wValue = register address (PL2303_REG_CONFIG = 0x0002)
-  // wIndex = register value:
-  //   PL2303_CONFIG_FLOW_CTRL (0x44) to enable RTS/CTS hardware flow control
-  //   PL2303_CONFIG_NO_FLOW   (0x00) to disable hardware flow control
+  // Write to PL2303_REG_FLOW_CTRL (register 0).
+  // wIndex carries the flow-control bits in the upper nibble:
+  //   PL2303_FLOWCTRL_RTS_CTS (0x60) - enable RTS/CTS
+  //   PL2303_FLOWCTRL_NONE    (0x00) - no hardware flow control
   //
-  DevReq.RequestType = PL2303_VENDOR_WRITE_REQUEST_TYPE;
-  DevReq.Request     = PL2303_VENDOR_REQUEST;
-  DevReq.Value       = PL2303_REG_CONFIG;
-  DevReq.Index       = FlowControlEnable ? PL2303_CONFIG_FLOW_CTRL : PL2303_CONFIG_NO_FLOW;
-  DevReq.Length      = 0;
-
-  Status = UsbIo->UsbControlTransfer (
-                    UsbIo,
-                    &DevReq,
-                    EfiUsbNoData,
-                    WDR_TIMEOUT,
-                    NULL,
-                    0,
-                    &ReturnValue
-                    );
-  if (EFI_ERROR (Status)) {
-    return EFI_DEVICE_ERROR;
-  }
-  return EFI_SUCCESS;
+  return VendorWrite (
+           UsbIo,
+           PL2303_REG_FLOW_CTRL,
+           FlowControlEnable ? PL2303_FLOWCTRL_RTS_CTS : PL2303_FLOWCTRL_NONE
+           );
 }
 
 /**
@@ -949,11 +939,113 @@ GetControlBitsInternal (
 }
 
 /**
-  Sends the Prolific vendor write initialisation sequence to the PL2303.
+  Issues a single Prolific vendor write control transfer.
 
-  This vendor-specific sequence configures the PL2303 internal registers
-  to their operational defaults and is required before serial communication
-  can begin.
+  @param  UsbIo[in]    USB I/O Protocol instance pointer
+  @param  Value[in]    wValue: register address to write
+  @param  Index[in]    wIndex: value to write into the register
+
+  @retval EFI_SUCCESS        Transfer succeeded
+  @retval EFI_DEVICE_ERROR   Transfer failed
+
+**/
+STATIC
+EFI_STATUS
+VendorWrite (
+  IN EFI_USB_IO_PROTOCOL  *UsbIo,
+  IN UINT16               Value,
+  IN UINT16               Index
+  )
+{
+  EFI_USB_DEVICE_REQUEST  DevReq;
+  UINT32                  ReturnValue;
+
+  DevReq.RequestType = PL2303_VENDOR_WRITE_REQUEST_TYPE;
+  DevReq.Request     = PL2303_VENDOR_REQUEST;
+  DevReq.Value       = Value;
+  DevReq.Index       = Index;
+  DevReq.Length      = 0;
+
+  if (EFI_ERROR (UsbIo->UsbControlTransfer (
+                           UsbIo,
+                           &DevReq,
+                           EfiUsbNoData,
+                           WDR_TIMEOUT,
+                           NULL,
+                           0,
+                           &ReturnValue
+                           )))
+  {
+    return EFI_DEVICE_ERROR;
+  }
+  return EFI_SUCCESS;
+}
+
+/**
+  Issues a single Prolific vendor read control transfer (1 byte).
+
+  The returned byte is discarded; the read is required to advance the
+  device's internal state machine during the startup sequence.
+
+  @param  UsbIo[in]    USB I/O Protocol instance pointer
+  @param  Value[in]    wValue: register address to read
+
+  @retval EFI_SUCCESS        Transfer succeeded
+  @retval EFI_DEVICE_ERROR   Transfer failed
+
+**/
+STATIC
+EFI_STATUS
+VendorRead (
+  IN EFI_USB_IO_PROTOCOL  *UsbIo,
+  IN UINT16               Value
+  )
+{
+  EFI_USB_DEVICE_REQUEST  DevReq;
+  UINT8                   Buf;
+  UINT32                  ReturnValue;
+
+  DevReq.RequestType = PL2303_VENDOR_READ_REQUEST_TYPE;
+  DevReq.Request     = PL2303_VENDOR_REQUEST;
+  DevReq.Value       = Value;
+  DevReq.Index       = 0;
+  DevReq.Length      = 1;
+
+  if (EFI_ERROR (UsbIo->UsbControlTransfer (
+                           UsbIo,
+                           &DevReq,
+                           EfiUsbDataIn,
+                           WDR_TIMEOUT,
+                           &Buf,
+                           1,
+                           &ReturnValue
+                           )))
+  {
+    return EFI_DEVICE_ERROR;
+  }
+  return EFI_SUCCESS;
+}
+
+/**
+  Sends the Prolific vendor initialisation sequence to the PL2303.
+
+  Replicates the startup and pipe-reset sequence performed by the Linux
+  pl2303 driver for non-HXN, non-legacy devices (pl2303_startup +
+  pl2303_open):
+
+    pl2303_vendor_read (0x8484)
+    pl2303_vendor_write(0x0404, 0)
+    pl2303_vendor_read (0x8484)
+    pl2303_vendor_read (0x8383)
+    pl2303_vendor_read (0x8484)
+    pl2303_vendor_write(0x0404, 1)
+    pl2303_vendor_read (0x8484)
+    pl2303_vendor_read (0x8383)
+    pl2303_vendor_write(0x0000, 1)   // reg 0  = 1
+    pl2303_vendor_write(0x0001, 0)   // reg 1  = 0
+    pl2303_vendor_write(0x0002, 0x44)// reg 2  = 0x44 (non-legacy config)
+    pl2303_vendor_write(0x0008, 0)   // reset upstream pipe
+    pl2303_vendor_write(0x0009, 0)   // reset downstream pipe
 
   @param  UsbSerialDevice[in]  A pointer to the USB Serial device
 
@@ -967,67 +1059,37 @@ ResetInternal (
   IN USB_SER_DEV  *UsbSerialDevice
   )
 {
-  EFI_STATUS              Status;
-  EFI_USB_DEVICE_REQUEST  DevReq;
-  UINT32                  ReturnValue;
+  EFI_USB_IO_PROTOCOL  *UsbIo;
+
+  UsbIo = UsbSerialDevice->UsbIo;
 
   //
-  // Prolific PL2303 initialisation sequence.
-  // Each step issues a vendor write (bmRequestType=0x40, bRequest=0x01)
-  // with wValue = register address and wIndex = value to write.
+  // Startup sequence: alternating reads/writes that advance the device's
+  // internal state machine (mirrors pl2303_startup in Linux pl2303.c).
   //
-  // Step 1: Set flow-control register (0x0000) to 0x0001
-  // Step 2: Set modem-control register (0x0001) to 0x0000
-  // Step 3: Set configuration register (0x0002) to 0x0044 (default config)
+  if (EFI_ERROR (VendorRead  (UsbIo, 0x8484))) { return EFI_DEVICE_ERROR; }
+  if (EFI_ERROR (VendorWrite (UsbIo, 0x0404, 0))) { return EFI_DEVICE_ERROR; }
+  if (EFI_ERROR (VendorRead  (UsbIo, 0x8484))) { return EFI_DEVICE_ERROR; }
+  if (EFI_ERROR (VendorRead  (UsbIo, 0x8383))) { return EFI_DEVICE_ERROR; }
+  if (EFI_ERROR (VendorRead  (UsbIo, 0x8484))) { return EFI_DEVICE_ERROR; }
+  if (EFI_ERROR (VendorWrite (UsbIo, 0x0404, 1))) { return EFI_DEVICE_ERROR; }
+  if (EFI_ERROR (VendorRead  (UsbIo, 0x8484))) { return EFI_DEVICE_ERROR; }
+  if (EFI_ERROR (VendorRead  (UsbIo, 0x8383))) { return EFI_DEVICE_ERROR; }
+
   //
-  DevReq.RequestType = PL2303_VENDOR_WRITE_REQUEST_TYPE;
-  DevReq.Request     = PL2303_VENDOR_REQUEST;
-  DevReq.Length      = 0;
+  // Register initialisation: set regs 0, 1, 2 to operational defaults
+  // (mirrors pl2303_vendor_write(0/1/2) at end of pl2303_startup).
+  //
+  if (EFI_ERROR (VendorWrite (UsbIo, PL2303_REG_FLOW_CTRL,  0x0001))) { return EFI_DEVICE_ERROR; }
+  if (EFI_ERROR (VendorWrite (UsbIo, PL2303_REG_MODEM_CTRL, 0x0000))) { return EFI_DEVICE_ERROR; }
+  if (EFI_ERROR (VendorWrite (UsbIo, PL2303_REG_CONFIG, PL2303_CONFIG_INIT))) { return EFI_DEVICE_ERROR; }
 
-  DevReq.Value = PL2303_REG_FLOW_CTRL;
-  DevReq.Index = 0x0001;
-  Status = UsbSerialDevice->UsbIo->UsbControlTransfer (
-                                     UsbSerialDevice->UsbIo,
-                                     &DevReq,
-                                     EfiUsbNoData,
-                                     WDR_TIMEOUT,
-                                     NULL,
-                                     0,
-                                     &ReturnValue
-                                     );
-  if (EFI_ERROR (Status)) {
-    return EFI_DEVICE_ERROR;
-  }
-
-  DevReq.Value = PL2303_REG_MODEM_CTRL;
-  DevReq.Index = 0x0000;
-  Status = UsbSerialDevice->UsbIo->UsbControlTransfer (
-                                     UsbSerialDevice->UsbIo,
-                                     &DevReq,
-                                     EfiUsbNoData,
-                                     WDR_TIMEOUT,
-                                     NULL,
-                                     0,
-                                     &ReturnValue
-                                     );
-  if (EFI_ERROR (Status)) {
-    return EFI_DEVICE_ERROR;
-  }
-
-  DevReq.Value = PL2303_REG_CONFIG;
-  DevReq.Index = PL2303_CONFIG_NO_FLOW;
-  Status = UsbSerialDevice->UsbIo->UsbControlTransfer (
-                                     UsbSerialDevice->UsbIo,
-                                     &DevReq,
-                                     EfiUsbNoData,
-                                     WDR_TIMEOUT,
-                                     NULL,
-                                     0,
-                                     &ReturnValue
-                                     );
-  if (EFI_ERROR (Status)) {
-    return EFI_DEVICE_ERROR;
-  }
+  //
+  // Pipe reset: flush upstream and downstream data pipes
+  // (mirrors pl2303_vendor_write(8/9) in pl2303_open for non-legacy HX+).
+  //
+  if (EFI_ERROR (VendorWrite (UsbIo, 0x0008, 0))) { return EFI_DEVICE_ERROR; }
+  if (EFI_ERROR (VendorWrite (UsbIo, 0x0009, 0))) { return EFI_DEVICE_ERROR; }
 
   return EFI_SUCCESS;
 }

@@ -89,10 +89,19 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
 #define PL2303_REG_CONFIG                   0x0002
 
 //
-// PL2303_REG_CONFIG values
+// PL2303_REG_FLOW_CTRL (reg 0) wIndex values for hardware flow control.
+// These are OR-ed into bits [7:4] of the register.
+// (See Linux pl2303.c: pl2303_update_reg(serial, 0, PL2303_FLOWCTRL_MASK, ...))
 //
-#define PL2303_CONFIG_NO_FLOW               0x00  // No hardware flow control
-#define PL2303_CONFIG_FLOW_CTRL             0x44  // Enable RTS/CTS hardware flow control
+#define PL2303_FLOWCTRL_NONE                0x00  // No hardware flow control
+#define PL2303_FLOWCTRL_RTS_CTS             0x60  // RTS/CTS hardware flow control
+
+//
+// PL2303_REG_CONFIG (reg 2) initialization value.
+// Written during device startup (non-legacy HX+ devices).
+// (See Linux pl2303_startup: pl2303_vendor_write(serial, 2, 0x44))
+//
+#define PL2303_CONFIG_INIT                  0x44
 
 //
 // Valid baud rate range for PL2303
