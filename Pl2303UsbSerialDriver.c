@@ -659,7 +659,7 @@ SetAttributesInternal (
 
 StatusError:
   gBS->RestoreTPL (Tpl);
-  if ((Status != EFI_INVALID_PARAMETER) || (Status != EFI_DEVICE_ERROR)) {
+  if ((Status != EFI_INVALID_PARAMETER) && (Status != EFI_DEVICE_ERROR)) {
     return EFI_DEVICE_ERROR;
   } else {
     return Status;
@@ -858,8 +858,8 @@ SetControlBitsInternal (
   return Status;
 
 StatusError:
-  if ((Status != EFI_INVALID_PARAMETER) ||
-      (Status != EFI_DEVICE_ERROR)      ||
+  if ((Status != EFI_INVALID_PARAMETER) &&
+      (Status != EFI_DEVICE_ERROR)      &&
       (Status != EFI_UNSUPPORTED)          ) {
     return EFI_DEVICE_ERROR;
   } else {
