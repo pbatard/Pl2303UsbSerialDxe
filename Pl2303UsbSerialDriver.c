@@ -1,6 +1,7 @@
 /** @file
   USB Serial Driver that manages USB to Serial and produces Serial IO Protocol.
 
+Copyright (c) 2026, Pete Batard <pete@akeo.ie>
 Copyright (c) 2004 - 2013, Intel Corporation. All rights reserved.
 Portions Copyright 2012 Ashley DeSimone
 SPDX-License-Identifier: BSD-2-Clause-Patent
@@ -8,22 +9,21 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
 **/
 
 //
-
-// Tested with VEND_ID 0x0403, DEVICE_ID 0x6001
+// Tested with VID 0x067B, PID 0x2303 (Prolific PL2303)
 //
 // Driver starts the device with the following values:
 // 115200, No parity, 8 data bits, 1 stop bit, No Flow control
 //
 
-#include "FtdiUsbSerialDriver.h"
+#include "Pl2303UsbSerialDriver.h"
 
 //
-// Table of supported devices. This is the device information that this
-// driver was developed with. Add other FTDI devices as needed.
+// Table of supported devices.
+// Add other Prolific devices as needed.
 //
 USB_DEVICE gUSBDeviceList[] = {
-  {VID_FTDI, DID_FTDI_FT232},
-  {0,0}
+  {VID_PROLIFIC, DID_PL2303},
+  {0, 0}
 };
 
 //
@@ -37,11 +37,6 @@ EFI_DRIVER_BINDING_PROTOCOL  gUsbSerialDriverBinding = {
   NULL,
   NULL
 };
-
-//
-// Table with the nearest power of 2 for the numbers 0-15
-//
-UINT8 gRoundedPowersOf2[16] = { 0, 2, 2, 4, 4, 4, 8, 8, 8, 8, 8, 8, 16, 16, 16, 16 };
 
 /**
   Check to see if the device path node is the Flow control node
@@ -94,7 +89,7 @@ ContainsFlowControl (
   BOT transfer is composed of three phases: Command, Data, and Status.
   This is the Data phase.
 
-  @param  UsbBot[in]                     The USB BOT device
+  @param  UsbSerDev[in]                  The USB Serial device
   @param  DataDir[in]                    The direction of the data
   @param  Data[in, out]                  The buffer to hold data
   @param  TransLen[in, out]              The expected length of the data
@@ -102,13 +97,13 @@ ContainsFlowControl (
 
   @retval EFI_SUCCESS                    The data is transferred
   @retval EFI_SUCCESS                    No data to transfer
-  @retval EFI_NOT_READY                  The device return NAK to the transfer
+  @retval EFI_NOT_READY                  The device returned NAK to the transfer
   @retval Others                         Failed to transfer data
 
 **/
 EFI_STATUS
 UsbSerialDataTransfer (
-  IN USB_SER_DEV             *UsbBot,
+  IN USB_SER_DEV             *UsbSerDev,
   IN EFI_USB_DATA_DIRECTION  DataDir,
   IN OUT VOID                *Data,
   IN OUT UINTN               *TransLen,
@@ -130,25 +125,25 @@ UsbSerialDataTransfer (
   // Select the endpoint then issue the transfer
   //
   if (DataDir == EfiUsbDataIn) {
-    Endpoint = &UsbBot->InEndpointDescriptor;
+    Endpoint = &UsbSerDev->InEndpointDescriptor;
   } else {
-    Endpoint = &UsbBot->OutEndpointDescriptor;
+    Endpoint = &UsbSerDev->OutEndpointDescriptor;
   }
 
   Result = 0;
-  Status = UsbBot->UsbIo->UsbBulkTransfer (
-                            UsbBot->UsbIo,
-                            Endpoint->EndpointAddress,
-                            Data,
-                            TransLen,
-                            Timeout,
-                            &Result
-                            );
+  Status = UsbSerDev->UsbIo->UsbBulkTransfer (
+                              UsbSerDev->UsbIo,
+                              Endpoint->EndpointAddress,
+                              Data,
+                              TransLen,
+                              Timeout,
+                              &Result
+                              );
   if (EFI_ERROR (Status)) {
     if (USB_IS_ERROR (Result, EFI_USB_ERR_NAK)) {
       Status = EFI_NOT_READY;
     } else {
-      UsbBot->Shutdown = TRUE; // Fixes infinite loop in older EFI
+      UsbSerDev->Shutdown = TRUE; // Fixes infinite loop in older EFI
     }
     return Status;
   }
@@ -156,55 +151,10 @@ UsbSerialDataTransfer (
 }
 
 /**
-  Sets the status values of the Usb Serial Device.
+  Initiates a read operation on the USB Serial Device.
 
-  @param  UsbSerialDevice[in]  Handle to the Usb Serial Device to set the status
-                               for
-  @param  StatusBuffer[in]     Buffer holding the status values
-
-  @retval EFI_SUCCESS          The status values were read and set correctly
-
-**/
-EFI_STATUS
-EFIAPI
-SetStatusInternal (
-  IN USB_SER_DEV  *UsbSerialDevice,
-  IN UINT8        *StatusBuffer
-  )
-{
-  UINT8  Msr;
-
-  Msr = (StatusBuffer[0] & MSR_MASK);
-
-  //
-  // set the Status values to disabled
-  //
-  UsbSerialDevice->StatusValues.CtsState = FALSE;
-  UsbSerialDevice->StatusValues.DsrState = FALSE;
-  UsbSerialDevice->StatusValues.RiState  = FALSE;
-  UsbSerialDevice->StatusValues.SdState  = FALSE;
-
-  //
-  // Check the values from the status buffer and set the appropriate status
-  // values to enabled
-  //
-  if ((Msr & CTS_MASK) == CTS_MASK) {
-    UsbSerialDevice->StatusValues.CtsState = TRUE;
-  }
-  if ((Msr & DSR_MASK) == DSR_MASK) {
-    UsbSerialDevice->StatusValues.DsrState = TRUE;
-  }
-  if ((Msr & RI_MASK) == RI_MASK) {
-    UsbSerialDevice->StatusValues.RiState = TRUE;
-  }
-  if ((Msr & SD_MASK) == SD_MASK) {
-    UsbSerialDevice->StatusValues.SdState = TRUE;
-  }
-  return EFI_SUCCESS;
-}
-
-/**
-  Initiates a read operation on the Usb Serial Device.
+  The PL2303 returns raw serial data on the bulk IN endpoint with no
+  status prefix bytes.
 
   @param  UsbSerialDevice[in]        Handle to the USB device to read
   @param  BufferSize[in, out]        On input, the size of the Buffer. On output,
@@ -216,7 +166,7 @@ SetStatusInternal (
 
   @retval EFI_SUCCESS                The data was read.
   @retval EFI_DEVICE_ERROR           The device reported an error.
-  @retval EFI_TIMEOUT                The data write was stopped due to a timeout.
+  @retval EFI_TIMEOUT                The data read was stopped due to a timeout.
 
 **/
 EFI_STATUS
@@ -232,7 +182,6 @@ ReadDataFromUsb (
   UINT8       *ReadBuffer;
   UINTN       Index;
   EFI_TPL     Tpl;
-  UINT8       StatusBuffer[2]; // buffer to store the status bytes
 
   ReadBufferSize = 512;
   ReadBuffer     = &(UsbSerialDevice->ReadBuffer[0]);
@@ -248,7 +197,7 @@ ReadDataFromUsb (
              EfiUsbDataIn,
              ReadBuffer,
              &ReadBufferSize,
-             FTDI_TIMEOUT*2  //Padded because timers won't be exactly aligned
+             PL2303_TIMEOUT * 2  //Padded because timers won't be exactly aligned
              );
   if (EFI_ERROR (Status)) {
     gBS->RestoreTPL (Tpl);
@@ -260,33 +209,15 @@ ReadDataFromUsb (
   }
 
   //
-  // Store the status bytes in the status buffer
+  // The PL2303 returns raw serial data on the bulk IN endpoint with no
+  // prepended status bytes, so all received bytes are stored directly.
   //
-  for (Index = 0; Index < 2; Index++) {//only the first 2 bytes are status bytes
-    StatusBuffer[Index] = ReadBuffer[Index];
-  }
-  //
-  // update the statusvalue field of the usbserialdevice
-  //
-  Status = SetStatusInternal (UsbSerialDevice, StatusBuffer);
-  if (Status != EFI_SUCCESS) {
-  }
-
-  //
-  // Store the read data in the read buffer, start at 2 to ignore status bytes
-  //
-  for (Index = 2; Index < ReadBufferSize; Index++) {
+  for (Index = 0; Index < ReadBufferSize; Index++) {
     if (((UsbSerialDevice->DataBufferTail + 1) % SW_FIFO_DEPTH) == UsbSerialDevice->DataBufferHead) {
       break;
     }
-    if (ReadBuffer[Index] == 0x00) {
-      //
-      // This is null, do not add
-      //
-    } else {
-      UsbSerialDevice->DataBuffer[UsbSerialDevice->DataBufferTail] = ReadBuffer[Index];
-      UsbSerialDevice->DataBufferTail = (UsbSerialDevice->DataBufferTail + 1) % SW_FIFO_DEPTH;
-    }
+    UsbSerialDevice->DataBuffer[UsbSerialDevice->DataBufferTail] = ReadBuffer[Index];
+    UsbSerialDevice->DataBufferTail = (UsbSerialDevice->DataBufferTail + 1) % SW_FIFO_DEPTH;
   }
 
   //
@@ -311,62 +242,36 @@ ReadDataFromUsb (
 }
 
 /**
-  Sets the initial status values of the Usb Serial Device by reading the status
-  bytes from the device.
+  Sets the initial status values of the USB Serial Device.
 
-  @param  UsbSerialDevice[in]  Handle to the Usb Serial Device that needs its
-                               initial status values set
+  The PL2303 does not report modem status on the bulk IN endpoint, so
+  status values are initialised to their default (inactive) state.
 
-  @retval EFI_SUCCESS          The status bytes were read successfully and the
-                               initial status values were set correctly
-  @retval EFI_TIMEOUT          The read of the status bytes was stopped due to a
-                               timeout
-  @retval EFI_DEVICE_ERROR     The device reported an error during the read of
-                               the status bytes
+  @param  UsbSerialDevice[in]  Handle to the USB Serial Device
+
+  @retval EFI_SUCCESS          Always succeeds
 
 **/
 EFI_STATUS
 EFIAPI
 SetInitialStatus (
-  IN USB_SER_DEV          *UsbSerialDevice
+  IN USB_SER_DEV  *UsbSerialDevice
   )
 {
-  EFI_STATUS      Status;
-  UINTN           BufferSize;
-  EFI_TPL         Tpl;
-  UINT8           StatusBuffer[2];
-
-  Status          = EFI_UNSUPPORTED;
-  BufferSize      = sizeof (StatusBuffer);
-
-  if (UsbSerialDevice->Shutdown) {
-    return EFI_DEVICE_ERROR;
-  }
-
-  Tpl = gBS->RaiseTPL (TPL_NOTIFY);
-
-  Status = UsbSerialDataTransfer (
-             UsbSerialDevice,
-             EfiUsbDataIn,
-             StatusBuffer,
-             &BufferSize,
-             40    //Slightly more than 2x the FTDI polling frequency to make sure that data will be returned
-             );
-
-  Status = SetStatusInternal (UsbSerialDevice, StatusBuffer);
-
-  gBS->RestoreTPL (Tpl);
-
-  return Status;
+  UsbSerialDevice->StatusValues.CtsState = FALSE;
+  UsbSerialDevice->StatusValues.DsrState = FALSE;
+  UsbSerialDevice->StatusValues.RiState  = FALSE;
+  UsbSerialDevice->StatusValues.SdState  = FALSE;
+  return EFI_SUCCESS;
 }
 
 /**
   UsbSerialDriverCheckInput.
-  attempts to read data in from the device periodically, stores any read data
+  Attempts to read data in from the device periodically, stores any read data
   and updates the control attributes.
 
   @param  Event[in]
-  @param  Context[in]....The current instance of the USB serial device
+  @param  Context[in]   The current instance of the USB Serial device
 
 **/
 VOID
@@ -406,97 +311,6 @@ UsbSerialDriverCheckInput (
     //
     UsbSerialDevice->ControlBits &= ~(EFI_SERIAL_INPUT_BUFFER_EMPTY);
   }
-}
-
-/**
-  Encodes the baud rate into the format expected by the Ftdi device.
-
-  @param  BaudRate[in]                The baudrate to be set on the device
-  @param  EncodedBaudRate[out]        The baud rate encoded in the format
-                                      expected by the Ftdi device
-
-  @return EFI_SUCCESS                 Baudrate encoding was calculated
-                                      successfully
-  @return EFI_INVALID_PARAMETER       An invalid value of BaudRate was received
-
-**/
-EFI_STATUS
-EFIAPI
-EncodeBaudRateForFtdi (
-  IN  UINT64  BaudRate,
-  OUT UINT16  *EncodedBaudRate
-  )
-{
-  UINT32 Divisor;
-  UINT32 AdjustedFrequency;
-  UINT16 Result;
-
-  //
-  // Check to make sure we won't get an integer overflow
-  //
-  if ((BaudRate < 178) || ( BaudRate > ((FTDI_UART_FREQUENCY * 100) / 97))) {
-    return EFI_INVALID_PARAMETER;
-  }
-
-  //
-  // Baud Rates of 2000000 and 3000000 are special cases
-  //
-  if ((BaudRate >= FTDI_SPECIAL_CASE_300_MIN) && (BaudRate <= FTDI_SPECIAL_CASE_300_MAX)) {
-    *EncodedBaudRate = 0;
-    return EFI_SUCCESS;
-  }
-  if ((BaudRate >= FTDI_SPECIAL_CASE_200_MIN) && (BaudRate <= FTDI_SPECIAL_CASE_200_MAX)) {
-    *EncodedBaudRate = 1;
-    return EFI_SUCCESS;
-  }
-
-  //
-  // Compute divisor
-  //
-  Divisor = (FTDI_UART_FREQUENCY << 4) / (UINT32)BaudRate;
-
-  //
-  // Round the last 4 bits to the nearest power of 2
-  //
-  Divisor = (Divisor & ~(0xF)) + (gRoundedPowersOf2[Divisor & 0xF]);
-
-  //
-  // Check to make sure computed divisor is within 
-  // the min and max that FTDI controller will accept
-  //
-  if (Divisor < FTDI_MIN_DIVISOR) {
-    Divisor = FTDI_MIN_DIVISOR;
-  } else if (Divisor > FTDI_MAX_DIVISOR) {
-    Divisor = FTDI_MAX_DIVISOR;
-  }
-
-  //
-  // Check to make sure the frequency that the FTDI chip will need to
-  // generate to attain the requested Baud Rate is within 3% of the
-  // 3MHz clock frequency that the FTDI chip runs at.
-  //
-  // (3MHz * 1600) / 103 = 46601941
-  // (3MHz * 1600) / 97  = 49484536
-  //
-  AdjustedFrequency = (((UINT32)BaudRate) * Divisor);
-  if ((AdjustedFrequency < FTDI_MIN_FREQUENCY) || (AdjustedFrequency > FTDI_MAX_FREQUENCY)) {
-    return EFI_INVALID_PARAMETER;
-  }
-
-  //
-  // Encode the Divisor into the format FTDI expects
-  //
-  Result = (UINT16)(Divisor >> 4);
-  if ((Divisor & 0x8) != 0) {
-    Result |= 0x4000;
-  } else if ((Divisor & 0x4) != 0) {
-    Result |= 0x8000;
-  } else if ((Divisor & 0x2) != 0) {
-    Result |= 0xC000;
-  }
-
-  *EncodedBaudRate = Result;
-  return EFI_SUCCESS;
 }
 
 /**
@@ -540,14 +354,12 @@ IsUsbSerial (
         //
         // Checks to see if a string descriptor can be pulled from the device in
         // the selected language. If not False is returned indicating that this
-        // is not a Usb Serial Device that can be managegd by this driver
+        // is not a USB Serial Device that can be managed by this driver.
         //
         StrMfg = NULL;
         Status = UsbIo->UsbGetStringDescriptor (
                           UsbIo,
-                          USB_US_LANG_ID, // LANGID selector, should make this
-                                          // more robust to verify lang support
-                                          // for device
+                          USB_US_LANG_ID,
                           DeviceDescriptor.StrManufacturer,
                           &StrMfg
                           );
@@ -565,31 +377,28 @@ IsUsbSerial (
 }
 
 /**
-  Internal function that sets the Data Bits, Stop Bits and Parity values on the
-  Usb Serial Device with a single usb control transfer.
+  Internal function that sends a CDC SET_LINE_CODING request to configure
+  baud rate, data bits, parity, and stop bits on the PL2303 device.
 
-  @param  UsbIo[in]                  Usb Io Protocol instance pointer
-  @param  DataBits[in]               The data bits value to be set on the Usb
-                                     Serial Device
-  @param  Parity[in]                 The parity type that will be set on the Usb
-                                     Serial Device
-  @param  StopBits[in]               The stop bits type that will be set on the
-                                     Usb Serial Device
-  @param  LastSettings[in]           A pointer to the Usb Serial Device's
-                                     PREVIOUS_ATTRIBUTES item
+  All parameter values must already be fully resolved (no Default/0 values).
 
-  @retval EFI_SUCCESS                The data items were correctly set on the
-                                     USB Serial Device
-  @retval EFI_INVALID_PARAMETER      An invalid data parameter or an invalid
-                                     combination or parameters was used
-  @retval EFI_DEVICE_ERROR           The device is not functioning correctly and
-                                     the data values were unable to be set
+  @param  UsbIo[in]                  USB I/O Protocol instance pointer
+  @param  BaudRate[in]               Baud rate in bits per second
+  @param  DataBits[in]               Number of data bits (5, 6, 7, or 8)
+  @param  Parity[in]                 Parity type
+  @param  StopBits[in]               Stop bits type
+  @param  LastSettings[in]           Pointer to the device's PREVIOUS_ATTRIBUTES
+
+  @retval EFI_SUCCESS                Line coding was set successfully
+  @retval EFI_INVALID_PARAMETER      An invalid parameter combination was used
+  @retval EFI_DEVICE_ERROR           The device did not accept the request
 
 **/
 EFI_STATUS
 EFIAPI
-SetDataInternal (
+SetLineCodingInternal (
   IN EFI_USB_IO_PROTOCOL  *UsbIo,
+  IN UINT64               BaudRate,
   IN UINT8                DataBits,
   IN EFI_PARITY_TYPE      Parity,
   IN EFI_STOP_BITS_TYPE   StopBits,
@@ -599,236 +408,131 @@ SetDataInternal (
   EFI_STATUS              Status;
   EFI_USB_DEVICE_REQUEST  DevReq;
   UINT32                  ReturnValue;
-  UINT8                   ConfigurationValue;
+  PL2303_LINE_CODING      LineCoding;
+  UINT8                   ResolvedDataBits;
+  EFI_PARITY_TYPE         ResolvedParity;
+  EFI_STOP_BITS_TYPE      ResolvedStopBits;
+  UINT64                  ResolvedBaudRate;
 
   //
-  // Since data bits settings of 6,7,8 cannot be set with a stop bits setting of
-  // 1.5 check to see if this happens when the values of last settings are used
+  // Resolve default / zero values using the last known settings
   //
-  if ((DataBits == 0) && (StopBits == OneFiveStopBits)) {
-    if ((LastSettings->DataBits == 6) || (LastSettings->DataBits == 7) || (LastSettings->DataBits == 8)) {
-      return EFI_INVALID_PARAMETER;
-    }
-  } else if ((StopBits == DefaultStopBits) && ((DataBits == 6) || (DataBits == 7) || (DataBits == 8))) {
-    if (LastSettings->StopBits == OneFiveStopBits) {
-      return EFI_INVALID_PARAMETER;
-    }
-  } else if ((DataBits == 0) && (StopBits == DefaultStopBits)) {
-    if (LastSettings->StopBits == OneFiveStopBits) {
-      if ((LastSettings->DataBits == 6) || (LastSettings->DataBits == 7) || (LastSettings->DataBits == 8)) {
-        return EFI_INVALID_PARAMETER;
-      }
-    }
-  }
+  ResolvedBaudRate = (BaudRate   == 0)            ? LastSettings->BaudRate  : BaudRate;
+  ResolvedDataBits = (DataBits   == 0)            ? LastSettings->DataBits  : DataBits;
+  ResolvedParity   = (Parity     == DefaultParity) ? LastSettings->Parity    : Parity;
+  ResolvedStopBits = (StopBits   == DefaultStopBits) ? LastSettings->StopBits : StopBits;
 
   //
-  // set the DevReq.Value for the usb control transfer to the correct value
-  // based on the seleceted number of data bits if there is an invalid number of
-  // data bits requested return EFI_INVALID_PARAMETER
+  // 6, 7, or 8 data bits cannot be combined with 1.5 stop bits
   //
-  if (((DataBits < 5 ) || (DataBits > 8)) && (DataBits != 0)) {
+  if ((ResolvedDataBits >= 6) && (ResolvedDataBits <= 8) &&
+      (ResolvedStopBits == OneFiveStopBits)) {
     return EFI_INVALID_PARAMETER;
   }
-  if (DataBits == 0) {
-    //
-    // use the value of LastDataBits
-    //
-    DevReq.Value = SET_DATA_BITS (LastSettings->DataBits);
-  } else {
-    //
-    // use the value of DataBits
-    //
-    DevReq.Value = SET_DATA_BITS (DataBits);
+
+  //
+  // Validate data bits (PL2303 supports 5-8)
+  //
+  if ((ResolvedDataBits < 5) || (ResolvedDataBits > 8)) {
+    return EFI_INVALID_PARAMETER;
   }
 
   //
-  // Set Parity
+  // Validate baud rate range for PL2303
   //
-  if (Parity == DefaultParity) {
-    Parity = LastSettings->Parity;
-  }
-
-  if (Parity == NoParity) {
-    DevReq.Value |= SET_PARITY_NONE;
-  } else if (Parity == EvenParity) {
-    DevReq.Value |= SET_PARITY_EVEN;
-  } else if (Parity == OddParity){
-    DevReq.Value |= SET_PARITY_ODD;
-  } else if (Parity == MarkParity) {
-    DevReq.Value |= SET_PARITY_MARK;
-  } else if (Parity == SpaceParity) {
-    DevReq.Value |= SET_PARITY_SPACE;
+  if ((ResolvedBaudRate < PL2303_MIN_BAUD_RATE) ||
+      (ResolvedBaudRate > PL2303_MAX_BAUD_RATE)) {
+    return EFI_INVALID_PARAMETER;
   }
 
   //
-  // Set Stop Bits
+  // Build the 7-byte CDC line coding structure.
+  // DteRate is a 32-bit little-endian baud rate value.
   //
-  if (StopBits == DefaultStopBits) {
-    StopBits = LastSettings->StopBits;
+  LineCoding.DteRate = (UINT32)ResolvedBaudRate;
+
+  switch (ResolvedStopBits) {
+    case OneStopBit:
+      LineCoding.CharFormat = PL2303_STOP_BITS_1;
+      break;
+    case OneFiveStopBits:
+      LineCoding.CharFormat = PL2303_STOP_BITS_15;
+      break;
+    case TwoStopBits:
+      LineCoding.CharFormat = PL2303_STOP_BITS_2;
+      break;
+    default:
+      LineCoding.CharFormat = PL2303_STOP_BITS_1;
+      break;
   }
 
-  if (StopBits == OneStopBit) {
-    DevReq.Value |= SET_STOP_BITS_1;
-  } else if (StopBits == OneFiveStopBits) {
-    DevReq.Value |= SET_STOP_BITS_15;
-  } else if (StopBits == TwoStopBits) {
-    DevReq.Value |= SET_STOP_BITS_2;
+  switch (ResolvedParity) {
+    case NoParity:
+      LineCoding.ParityType = PL2303_PARITY_NONE;
+      break;
+    case OddParity:
+      LineCoding.ParityType = PL2303_PARITY_ODD;
+      break;
+    case EvenParity:
+      LineCoding.ParityType = PL2303_PARITY_EVEN;
+      break;
+    case MarkParity:
+      LineCoding.ParityType = PL2303_PARITY_MARK;
+      break;
+    case SpaceParity:
+      LineCoding.ParityType = PL2303_PARITY_SPACE;
+      break;
+    default:
+      LineCoding.ParityType = PL2303_PARITY_NONE;
+      break;
   }
 
+  LineCoding.DataBits = ResolvedDataBits;
+
   //
-  // set the rest of the DevReq parameters and perform the usb control transfer
-  // to set the data bits on the device
+  // Issue the CDC SET_LINE_CODING class request.
+  // bmRequestType = 0x21: OUT | Class | Interface
+  // bRequest      = 0x20: SET_LINE_CODING
+  // wValue        = 0
+  // wIndex        = 0 (interface number)
+  // wLength       = 7 (size of line coding structure)
   //
-  DevReq.Request     = FTDI_COMMAND_SET_DATA;
-  DevReq.RequestType = USB_REQ_TYPE_VENDOR;
-  DevReq.Index       = FTDI_PORT_IDENTIFIER;
-  DevReq.Length      = 0; // indicates that there is no data phase in this request
+  DevReq.RequestType = PL2303_CLASS_REQUEST_TYPE;
+  DevReq.Request     = PL2303_SET_LINE_CODING;
+  DevReq.Value       = 0;
+  DevReq.Index       = 0;
+  DevReq.Length      = sizeof (PL2303_LINE_CODING);
 
   Status = UsbIo->UsbControlTransfer (
                     UsbIo,
                     &DevReq,
                     EfiUsbDataOut,
                     WDR_SHORT_TIMEOUT,
-                    &ConfigurationValue,
-                    1,
+                    &LineCoding,
+                    sizeof (PL2303_LINE_CODING),
                     &ReturnValue
                     );
   if (EFI_ERROR (Status)) {
-    goto StatusError;
-  }
-  return Status;
-
-StatusError:
-  if ((Status != EFI_INVALID_PARAMETER) || (Status != EFI_DEVICE_ERROR)) {
     return EFI_DEVICE_ERROR;
-  } else {
-    return Status;
   }
+  return EFI_SUCCESS;
 }
 
 /**
-  Internal function that sets the baudrate on the Usb Serial Device.
+  Internal function that sets the baud rate, receive FIFO depth, transmit/receive
+  timeout, parity, data bits, and stop bits on the USB Serial device.
 
-  @param  UsbIo[in]                  Usb Io Protocol instance pointer
-  @param  BaudRate[in]               The baudrate value to be set on the device.
-                                     If this value is 0 the value of LastBaudRate
-                                     will be used instead
-  @param  LastBaudRate[in]           The baud rate value that was previously set
-                                     on the Usb Serial Device
-
-  @retval EFI_SUCCESS                The baudrate was set succesfully
-  @retval EFI_INVALID_PARAMETER      An invalid baudrate was used
-  @retval EFI_DEVICE_ERROR           The device is not functioning correctly and
-                                     the baudrate was unable to be set
-
-**/
-EFI_STATUS
-EFIAPI
-SetBaudRateInternal (
-  IN EFI_USB_IO_PROTOCOL  *UsbIo,
-  IN UINT64               BaudRate,
-  IN UINT64               LastBaudRate
-  )
-{
-  EFI_STATUS              Status;
-  EFI_USB_DEVICE_REQUEST  DevReq;
-  UINT32                  ReturnValue;
-  UINT8                   ConfigurationValue;
-  UINT16                  EncodedBaudRate;
-  EFI_TPL                 Tpl;
-
-  Tpl    = gBS->RaiseTPL(TPL_NOTIFY);
-
-  //
-  // set the value of DevReq.Value based on the value of BaudRate
-  // if 0 is selected as baud rate use the value of LastBaudRate
-  //
-  if (BaudRate == 0) {
-    Status = EncodeBaudRateForFtdi (LastBaudRate, &EncodedBaudRate);
-    if (EFI_ERROR (Status)) {
-      gBS->RestoreTPL (Tpl);
-      //
-      // EncodeBaudRateForFtdi returns EFI_INVALID_PARAMETER when not
-      // succesfull
-      //
-      return Status;
-    }
-    DevReq.Value = EncodedBaudRate;
-  } else {
-    Status = EncodeBaudRateForFtdi (BaudRate, &EncodedBaudRate);
-    if (EFI_ERROR (Status)) {
-      gBS->RestoreTPL (Tpl);
-      //
-      // EncodeBaudRateForFtdi returns EFI_INVALID_PARAMETER when not
-      // successfull
-      //
-      return Status;
-    }
-    DevReq.Value = EncodedBaudRate;
-  }
-
-  //
-  // set the remaining parameters of DevReq and perform the usb control transfer
-  // to set the device
-  //
-  DevReq.Request     = FTDI_COMMAND_SET_BAUDRATE;
-  DevReq.RequestType = USB_REQ_TYPE_VENDOR;
-  DevReq.Index       = FTDI_PORT_IDENTIFIER;
-  DevReq.Length      = 0; // indicates that there is no data phase in this request
-
-  Status = UsbIo->UsbControlTransfer (
-                    UsbIo,
-                    &DevReq,
-                    EfiUsbDataOut,
-                    WDR_SHORT_TIMEOUT,
-                    &ConfigurationValue,
-                    1,
-                    &ReturnValue
-                    );
-  if (EFI_ERROR (Status)) {
-    goto StatusError;
-  }
-  gBS->RestoreTPL (Tpl);
-  return Status;
-
-StatusError:
-  gBS->RestoreTPL (Tpl);
-  if ((Status != EFI_INVALID_PARAMETER) || (Status != EFI_DEVICE_ERROR)) {
-    return EFI_DEVICE_ERROR;
-  } else {
-    return Status;
-  }
-}
-
-/**
-  Sets the baud rate, receive FIFO depth, transmit/receice time out, parity,
-  data bits, and stop bits on a serial device.
-
-  @param  UsbSerialDevice[in]  Pointer to the current instance of the USB Serial
-                               Device.
-  @param  BaudRate[in]         The requested baud rate. A BaudRate value of 0
-                               will use the device's default interface speed.
-  @param  ReveiveFifoDepth[in] The requested depth of the FIFO on the receive
-                               side of the serial interface. A ReceiveFifoDepth
-                               value of 0 will use the device's default FIFO
-                               depth.
-  @param  Timeout[in]          The requested time out for a single character in
-                               microseconds.This timeout applies to both the
-                               transmit and receive side of the interface.A
-                               Timeout value of 0 will use the device's default
-                               time out value.
-  @param  Parity[in]           The type of parity to use on this serial device.
-                               A Parity value of DefaultParity will use the
-                               device's default parity value.
-  @param  DataBits[in]         The number of data bits to use on the serial
-                               device. A DataBits value of 0 will use the
-                               device's default data bit setting.
-  @param  StopBits[in]         The number of stop bits to use on this serial
-                               device. A StopBits value of DefaultStopBits will
-                               use the device's default number of stop bits.
+  @param  UsbSerialDevice[in]  Pointer to the current USB Serial Device instance.
+  @param  BaudRate[in]         The requested baud rate (0 = use device default).
+  @param  ReceiveFifoDepth[in] The requested receive FIFO depth (0 = use default).
+  @param  Timeout[in]          The requested per-character timeout in microseconds
+                               (0 = use default).
+  @param  Parity[in]           The parity type (DefaultParity = use current).
+  @param  DataBits[in]         The number of data bits (0 = use current).
+  @param  StopBits[in]         The stop bits type (DefaultStopBits = use current).
 
   @retval EFI_SUCCESS          The attributes were set
-  @retval EFI_DEVICE_ERROR     The attributes were not able to be set
+  @retval EFI_DEVICE_ERROR     The attributes could not be set
 
 **/
 EFI_STATUS
@@ -849,21 +553,24 @@ SetAttributesInternal (
   EFI_DEVICE_PATH_PROTOCOL  *RemainingDevicePath;
 
   Status = EFI_UNSUPPORTED;
-  Tpl    = gBS->RaiseTPL(TPL_NOTIFY);
+  Tpl    = gBS->RaiseTPL (TPL_NOTIFY);
   Uart   = NULL;
 
   //
-  // check for invalid combinations of parameters
+  // Check for invalid combinations of parameters
   //
   if (((DataBits >= 6) && (DataBits <= 8)) && (StopBits == OneFiveStopBits)) {
-    return  EFI_INVALID_PARAMETER;
+    gBS->RestoreTPL (Tpl);
+    return EFI_INVALID_PARAMETER;
   }
 
   //
-  // set data bits, parity and stop bits
+  // Send the CDC SET_LINE_CODING request with all serial parameters.
+  // Default/zero values are resolved inside SetLineCodingInternal.
   //
-  Status = SetDataInternal (
+  Status = SetLineCodingInternal (
              UsbSerialDevice->UsbIo,
+             BaudRate,
              DataBits,
              Parity,
              StopBits,
@@ -872,20 +579,9 @@ SetAttributesInternal (
   if (EFI_ERROR (Status)) {
     goto StatusError;
   }
-  //
-  // set baudrate
-  //
-  Status = SetBaudRateInternal (
-             UsbSerialDevice->UsbIo,
-             BaudRate,
-             UsbSerialDevice->LastSettings.BaudRate
-             );
-  if (EFI_ERROR (Status)){
-    goto StatusError;
-  }
 
   //
-  // update the values of UsbSerialDevice->LastSettings and UsbSerialDevice->SerialIo.Mode
+  // Update UsbSerialDevice->LastSettings and UsbSerialDevice->SerialIo.Mode
   //
   if (BaudRate == 0) {
     UsbSerialDevice->LastSettings.BaudRate   = UsbSerialDevice->LastSettings.BaudRate;
@@ -895,8 +591,8 @@ SetAttributesInternal (
     UsbSerialDevice->SerialIo.Mode->BaudRate = BaudRate;
   }
 
-  UsbSerialDevice->LastSettings.Timeout          = FTDI_TIMEOUT;
-  UsbSerialDevice->LastSettings.ReceiveFifoDepth = FTDI_MAX_RECEIVE_FIFO_DEPTH;
+  UsbSerialDevice->LastSettings.Timeout          = PL2303_TIMEOUT;
+  UsbSerialDevice->LastSettings.ReceiveFifoDepth = PL2303_MAX_RECEIVE_FIFO_DEPTH;
 
   if (Parity == DefaultParity) {
     UsbSerialDevice->LastSettings.Parity   = UsbSerialDevice->LastSettings.Parity;
@@ -963,26 +659,40 @@ SetAttributesInternal (
 
 StatusError:
   gBS->RestoreTPL (Tpl);
-  if ((Status != EFI_INVALID_PARAMETER) || (Status != EFI_DEVICE_ERROR)) {
+  if ((Status != EFI_INVALID_PARAMETER) && (Status != EFI_DEVICE_ERROR)) {
     return EFI_DEVICE_ERROR;
   } else {
     return Status;
   }
 }
 
+STATIC
+EFI_STATUS
+VendorWrite (
+  IN EFI_USB_IO_PROTOCOL  *UsbIo,
+  IN UINT16               Value,
+  IN UINT16               Index
+  );
+
 /**
-  Internal function that performs a Usb Control Transfer to set the flow control
-  on the Usb Serial Device.
+  Internal function that performs a vendor write control transfer to configure
+  hardware flow control on the PL2303 device.
 
-  @param  UsbIo[in]                  Usb Io Protocol instance pointer
-  @param  FlowControlEnable[in]      Data on the Enable/Disable status of Flow
-                                     Control on the Usb Serial Device
+  The PL2303 flow control setting lives in bits [7:4] of register 0 (the
+  flow-control register).  This matches the Linux driver:
+    pl2303_update_reg(serial, 0, PL2303_FLOWCTRL_MASK, 0x60)  // RTS/CTS
+    pl2303_update_reg(serial, 0, PL2303_FLOWCTRL_MASK, 0)     // none
 
-  @retval EFI_SUCCESS                The flow control was set on the Usb Serial
-                                     device
-  @retval EFI_INVALID_PARAMETER      An invalid flow control value was used
-  @retval EFI_EFI_UNSUPPORTED        The operation is not supported
-  @retval EFI_DEVICE_ERROR           The device is not functioning correctly
+  Because the driver initialises register 0 to 0x01 during startup and the
+  upper nibble is not used for anything else at this stage, we write the
+  combined value directly rather than performing a read-modify-write.
+
+  @param  UsbIo[in]                  USB I/O Protocol instance pointer
+  @param  FlowControlEnable[in]      TRUE to enable RTS/CTS hardware flow
+                                     control; FALSE to disable it
+
+  @retval EFI_SUCCESS                Flow control was configured
+  @retval EFI_DEVICE_ERROR           The device did not accept the request
 
 **/
 EFI_STATUS
@@ -992,207 +702,93 @@ SetFlowControlInternal (
   IN BOOLEAN              FlowControlEnable
   )
 {
-  EFI_STATUS               Status;
-  EFI_USB_DEVICE_REQUEST   DevReq;
-  UINT32                   ReturnValue;
-  UINT8                    ConfigurationValue;
-
   //
-  // set DevReq.Value based on the value of FlowControlEnable
+  // Write to PL2303_REG_FLOW_CTRL (register 0).
+  // wIndex carries the flow-control bits in the upper nibble:
+  //   PL2303_FLOWCTRL_RTS_CTS (0x60) - enable RTS/CTS
+  //   PL2303_FLOWCTRL_NONE    (0x00) - no hardware flow control
   //
-  if (!FlowControlEnable) {
-    DevReq.Value = NO_FLOW_CTRL;
-  }
-  if (FlowControlEnable) {
-    DevReq.Value = XON_XOFF_CTRL;
-  }
-  //
-  // set the remaining DevReq parameters and perform the usb control transfer to
-  // set the flow control on the device
-  //
-  DevReq.Request      = FTDI_COMMAND_SET_FLOW_CTRL;
-  DevReq.RequestType  = USB_REQ_TYPE_VENDOR;
-  DevReq.Index        = FTDI_PORT_IDENTIFIER;
-  DevReq.Length       = 0; // indicates that this transfer has no data phase
-  Status              = UsbIo->UsbControlTransfer (
-                                 UsbIo,
-                                 &DevReq,
-                                 EfiUsbDataOut,
-                                 WDR_TIMEOUT,
-                                 &ConfigurationValue,
-                                 1,
-                                 &ReturnValue
-                                 );
-  if (EFI_ERROR (Status)) {
-    goto StatusError;
-  }
-
-  return Status;
-
-StatusError:
-  if ((Status != EFI_INVALID_PARAMETER) ||
-      (Status != EFI_DEVICE_ERROR)      ||
-      (Status != EFI_UNSUPPORTED)          ) {
-    return EFI_DEVICE_ERROR;
-  } else {
-    return Status;
-  }
+  return VendorWrite (
+           UsbIo,
+           PL2303_REG_FLOW_CTRL,
+           FlowControlEnable ? PL2303_FLOWCTRL_RTS_CTS : PL2303_FLOWCTRL_NONE
+           );
 }
 
 /**
-  Internal function that performs a Usb Control Transfer to set the Dtr value on
-  the Usb Serial Device.
+  Internal function that performs a CDC SET_CONTROL_LINE_STATE request to set
+  the DTR and RTS signal lines on the PL2303 device.
 
-  @param  UsbIo[in]                  Usb Io Protocol instance pointer
-  @param  DtrEnable[in]              Data on the Enable/Disable status of the
-                                     Dtr for the Usb Serial Device
+  PL2303 combines DTR and RTS into a single SET_CONTROL_LINE_STATE command
+  (wValue bit 0 = DTR, bit 1 = RTS), so both states are set together.
 
-  @retval EFI_SUCCESS                The Dtr value was set on the Usb Serial
-                                     Device
-  @retval EFI_INVALID_PARAMETER      An invalid Dtr value was used
-  @retval EFI_UNSUPPORTED            The operation is not supported
-  @retval EFI_DEVICE_ERROR           The device is not functioning correctly
+  @param  UsbIo[in]                  USB I/O Protocol instance pointer
+  @param  DtrEnable[in]              TRUE to assert DTR; FALSE to deassert
+  @param  RtsEnable[in]              TRUE to assert RTS; FALSE to deassert
+
+  @retval EFI_SUCCESS                The control line state was set
+  @retval EFI_DEVICE_ERROR           The device did not accept the request
 
 **/
 EFI_STATUS
 EFIAPI
-SetDtrInternal (
+SetControlLineStateInternal (
   IN EFI_USB_IO_PROTOCOL  *UsbIo,
-  IN BOOLEAN              DtrEnable
-  )
-{
-  EFI_STATUS              Status;
-  EFI_USB_DEVICE_REQUEST  DevReq;
-  UINT32                  ReturnValue;
-  UINT8                   ConfigurationValue;
-
-  //
-  // set the value of DevReq.Value based on the value of DtrEnable
-  //
-  if (!DtrEnable) {
-    DevReq.Value = SET_DTR_LOW;
-  }
-  if (DtrEnable) {
-    DevReq.Value = SET_DTR_HIGH;
-  }
-  //
-  // set the remaining attributes of DevReq and perform the usb control transfer
-  // to set the device
-  //
-  DevReq.Request      = FTDI_COMMAND_MODEM_CTRL;
-  DevReq.RequestType  = USB_REQ_TYPE_VENDOR;
-  DevReq.Index        = FTDI_PORT_IDENTIFIER;
-  DevReq.Length       = 0; // indicates that there is no data phase in this transfer
-
-  Status = UsbIo->UsbControlTransfer (
-                    UsbIo,
-                    &DevReq,
-                    EfiUsbDataOut,
-                    WDR_TIMEOUT,
-                    &ConfigurationValue,
-                    1,
-                    &ReturnValue
-                    );
-  if (EFI_ERROR (Status)) {
-    goto StatusError;
-  }
-  return Status;
-
-StatusError:
-  if ((Status != EFI_INVALID_PARAMETER) ||
-      (Status != EFI_DEVICE_ERROR)      ||
-      (Status != EFI_UNSUPPORTED)          ) {
-    return EFI_DEVICE_ERROR;
-  } else {
-    return Status;
-  }
-}
-
-/**
-  Internal function that performs a Usb Control Transfer to set the Dtr value on
-  the Usb Serial Device.
-  
-  @param  UsbIo[in]                  Usb Io Protocol instance pointer
-  @param  RtsEnable[in]              Data on the Enable/Disable status of the
-                                     Rts for the Usb Serial Device
-
-  @retval EFI_SUCCESS                The Rts value was set on the Usb Serial
-                                     Device
-  @retval EFI_INVALID_PARAMETER      An invalid Rts value was used
-  @retval EFI_UNSUPPORTED            The operation is not supported
-  @retval EFI_DEVICE_ERROR           The device is not functioning correctly
-
-**/
-EFI_STATUS
-EFIAPI
-SetRtsInternal (
-  IN EFI_USB_IO_PROTOCOL  *UsbIo,
+  IN BOOLEAN              DtrEnable,
   IN BOOLEAN              RtsEnable
   )
 {
   EFI_STATUS              Status;
   EFI_USB_DEVICE_REQUEST  DevReq;
   UINT32                  ReturnValue;
-  UINT8                   ConfigurationValue;
+  UINT16                  ControlValue;
 
   //
-  // set DevReq.Value based on the value of RtsEnable
+  // Build the wValue bitmap: bit 0 = DTR, bit 1 = RTS
   //
-  if (!RtsEnable) {
-    DevReq.Value = SET_RTS_LOW;
-  }
-  if (RtsEnable) {
-    DevReq.Value = SET_RTS_HIGH;
-  }
+  ControlValue  = DtrEnable ? PL2303_CONTROL_DTR : 0;
+  ControlValue |= RtsEnable ? PL2303_CONTROL_RTS : 0;
 
   //
-  // set the remaining parameters of DevReq and perform the usb control transfer
-  // to set the values on the device
+  // Issue the CDC SET_CONTROL_LINE_STATE class request.
+  // bmRequestType = 0x21: OUT | Class | Interface
+  // bRequest      = 0x22: SET_CONTROL_LINE_STATE
+  // wValue        = control bitmap (DTR | RTS)
+  // wIndex        = 0 (interface number)
+  // wLength       = 0 (no data phase)
   //
-  DevReq.Request     = FTDI_COMMAND_MODEM_CTRL;
-  DevReq.RequestType = USB_REQ_TYPE_VENDOR;
-  DevReq.Index       = FTDI_PORT_IDENTIFIER;
-  DevReq.Length      = 0; // indicates that there is no data phase in this request
+  DevReq.RequestType = PL2303_CLASS_REQUEST_TYPE;
+  DevReq.Request     = PL2303_SET_CONTROL_LINE_STATE;
+  DevReq.Value       = ControlValue;
+  DevReq.Index       = 0;
+  DevReq.Length      = 0;
 
   Status = UsbIo->UsbControlTransfer (
                     UsbIo,
                     &DevReq,
-                    EfiUsbDataOut,
+                    EfiUsbNoData,
                     WDR_TIMEOUT,
-                    &ConfigurationValue,
-                    1,
+                    NULL,
+                    0,
                     &ReturnValue
                     );
   if (EFI_ERROR (Status)) {
-    goto StatusError;
-  }
-
-  return Status;
-
-StatusError:
-  if ((Status != EFI_INVALID_PARAMETER) ||
-      (Status != EFI_DEVICE_ERROR)      ||
-      (Status != EFI_UNSUPPORTED)          ) {
     return EFI_DEVICE_ERROR;
-  } else {
-    return Status;
   }
+  return EFI_SUCCESS;
 }
 
 /**
   Internal function that checks for valid control values and sets the control
-  bits on the Usb Serial Device.
+  bits on the USB Serial Device.
 
-  @param  UsbSerialDevice[in]        Handle to the Usb Serial Device whose
+  @param  UsbSerialDevice[in]        Handle to the USB Serial Device whose
                                      control bits are being set
-  @param  Control[in]                The control value passed to the function
-                                     that contains the values of the control
-                                     bits that are being set
+  @param  Control[in]                The control value containing the bits to set
 
-  @retval EFI_SUCCESS                The control bits were set on the Usb Serial
-                                     Device
+  @retval EFI_SUCCESS                The control bits were set
   @retval EFI_INVALID_PARAMETER      An invalid control value was encountered
-  @retval EFI_EFI_UNSUPPORTED        The operation is not supported
+  @retval EFI_UNSUPPORTED            The operation is not supported
   @retval EFI_DEVICE_ERROR           The device is not functioning correctly
 
 **/
@@ -1208,41 +804,36 @@ SetControlBitsInternal (
   EFI_DEVICE_PATH_PROTOCOL      *RemainingDevicePath;
 
   //
-  // check for invalid control parameters hardware and software loopback enabled
-  // must always be set to FALSE
+  // Hardware and software loopback are not supported by PL2303
   //
   Control->HardwareLoopBack = FALSE;
   Control->SoftwareLoopBack = FALSE;
 
   //
-  // set hardware flow control
+  // Set hardware flow control
   //
-  Status  = SetFlowControlInternal (
-              UsbSerialDevice->UsbIo,
-              Control->HardwareFlowControl
-              );
+  Status = SetFlowControlInternal (
+             UsbSerialDevice->UsbIo,
+             Control->HardwareFlowControl
+             );
   if (EFI_ERROR (Status)) {
     goto StatusError;
   }
 
   //
-  // set Dtr state
+  // Set DTR and RTS together via a single SET_CONTROL_LINE_STATE request
   //
-  Status = SetDtrInternal (UsbSerialDevice->UsbIo, Control->DtrState);
+  Status = SetControlLineStateInternal (
+             UsbSerialDevice->UsbIo,
+             Control->DtrState,
+             Control->RtsState
+             );
   if (EFI_ERROR (Status)) {
     goto StatusError;
   }
 
   //
-  // set Rts state
-  //
-  Status = SetRtsInternal (UsbSerialDevice->UsbIo, Control->RtsState);
-  if (EFI_ERROR (Status)){
-    goto StatusError;
-  }
-
-  //
-  // update the remaining control values for UsbSerialDevice->ControlValues
+  // Update the remaining control values for UsbSerialDevice->ControlValues
   //
   UsbSerialDevice->ControlValues.DtrState            = Control->DtrState;
   UsbSerialDevice->ControlValues.RtsState            = Control->RtsState;
@@ -1275,8 +866,8 @@ SetControlBitsInternal (
   return Status;
 
 StatusError:
-  if ((Status != EFI_INVALID_PARAMETER) ||
-      (Status != EFI_DEVICE_ERROR)      ||
+  if ((Status != EFI_INVALID_PARAMETER) &&
+      (Status != EFI_DEVICE_ERROR)      &&
       (Status != EFI_UNSUPPORTED)          ) {
     return EFI_DEVICE_ERROR;
   } else {
@@ -1286,15 +877,10 @@ StatusError:
 
 /**
   Internal function that calculates the Control value used by GetControlBits()
-  based on the status and control values of the Usb Serial Device.
+  based on the status and control values of the USB Serial Device.
 
-  @param  UsbSerialDevice[in]        Handle to the Usb Serial Devie whose status
-                                     and control values are being used to set
-                                     Control
-  @param  Control[out]               On output the formated value of Control
-                                     that has been calculated based on the
-                                     control and status values of the Usb Serial
-                                     Device
+  @param  UsbSerialDevice[in]        Handle to the USB Serial Device
+  @param  Control[out]               On output, the formatted Control value
 
   @retval EFI_SUCCESS                The value of Control was successfully
                                      calculated
@@ -1310,8 +896,8 @@ GetControlBitsInternal (
   *Control = 0;
 
   //
-  // Check the values of UsbSerialDevice->Status Values and modify control
-  // accordingly these values correspond to the modem status register
+  // Check the values of UsbSerialDevice->StatusValues and modify Control
+  // accordingly; these correspond to the modem status register
   //
   if (UsbSerialDevice->StatusValues.CtsState) {
     *Control |= EFI_SERIAL_CLEAR_TO_SEND;
@@ -1327,9 +913,8 @@ GetControlBitsInternal (
   }
 
   //
-  // check the values of UsbSerialDevice->ControlValues and modify control
-  // accordingly these values correspond to the values of the Modem Control
-  // Register
+  // Check the values of UsbSerialDevice->ControlValues and modify Control
+  // accordingly; these correspond to the modem control register
   //
   if (UsbSerialDevice->ControlValues.DtrState) {
     *Control |= EFI_SERIAL_DATA_TERMINAL_READY;
@@ -1344,15 +929,15 @@ GetControlBitsInternal (
     *Control |= EFI_SERIAL_HARDWARE_FLOW_CONTROL_ENABLE;
   }
   //
-  // check if the buffer is empty since only one is being used if it is empty
-  // set both the receive and transmit buffers to empty
+  // Check if the buffer is empty; if so set both the receive and transmit
+  // buffer flags to empty
   //
   if (UsbSerialDevice->DataBufferHead == UsbSerialDevice->DataBufferTail) {
     *Control |= EFI_SERIAL_OUTPUT_BUFFER_EMPTY;
     *Control |= EFI_SERIAL_INPUT_BUFFER_EMPTY;
   }
   //
-  // check for software loopback enable in UsbSerialDevice->ControlValues
+  // Check for software loopback enable in UsbSerialDevice->ControlValues
   //
   if (UsbSerialDevice->ControlValues.SoftwareLoopBack) {
     *Control |= EFI_SERIAL_SOFTWARE_LOOPBACK_ENABLE;
@@ -1362,15 +947,118 @@ GetControlBitsInternal (
 }
 
 /**
-  Resets the USB Serial Device
+  Issues a single Prolific vendor write control transfer.
 
-  This function is the internal method for resetting the device and is called by
-  SerialReset()
+  @param  UsbIo[in]    USB I/O Protocol instance pointer
+  @param  Value[in]    wValue: register address to write
+  @param  Index[in]    wIndex: value to write into the register
+
+  @retval EFI_SUCCESS        Transfer succeeded
+  @retval EFI_DEVICE_ERROR   Transfer failed
+
+**/
+STATIC
+EFI_STATUS
+VendorWrite (
+  IN EFI_USB_IO_PROTOCOL  *UsbIo,
+  IN UINT16               Value,
+  IN UINT16               Index
+  )
+{
+  EFI_USB_DEVICE_REQUEST  DevReq;
+  UINT32                  ReturnValue;
+
+  DevReq.RequestType = PL2303_VENDOR_WRITE_REQUEST_TYPE;
+  DevReq.Request     = PL2303_VENDOR_REQUEST;
+  DevReq.Value       = Value;
+  DevReq.Index       = Index;
+  DevReq.Length      = 0;
+
+  if (EFI_ERROR (UsbIo->UsbControlTransfer (
+                           UsbIo,
+                           &DevReq,
+                           EfiUsbNoData,
+                           WDR_TIMEOUT,
+                           NULL,
+                           0,
+                           &ReturnValue
+                           )))
+  {
+    return EFI_DEVICE_ERROR;
+  }
+  return EFI_SUCCESS;
+}
+
+/**
+  Issues a single Prolific vendor read control transfer (1 byte).
+
+  The returned byte is discarded; the read is required to advance the
+  device's internal state machine during the startup sequence.
+
+  @param  UsbIo[in]    USB I/O Protocol instance pointer
+  @param  Value[in]    wValue: register address to read
+
+  @retval EFI_SUCCESS        Transfer succeeded
+  @retval EFI_DEVICE_ERROR   Transfer failed
+
+**/
+STATIC
+EFI_STATUS
+VendorRead (
+  IN EFI_USB_IO_PROTOCOL  *UsbIo,
+  IN UINT16               Value
+  )
+{
+  EFI_USB_DEVICE_REQUEST  DevReq;
+  UINT8                   Buf;
+  UINT32                  ReturnValue;
+
+  DevReq.RequestType = PL2303_VENDOR_READ_REQUEST_TYPE;
+  DevReq.Request     = PL2303_VENDOR_REQUEST;
+  DevReq.Value       = Value;
+  DevReq.Index       = 0;
+  DevReq.Length      = 1;
+
+  if (EFI_ERROR (UsbIo->UsbControlTransfer (
+                           UsbIo,
+                           &DevReq,
+                           EfiUsbDataIn,
+                           WDR_TIMEOUT,
+                           &Buf,
+                           1,
+                           &ReturnValue
+                           )))
+  {
+    return EFI_DEVICE_ERROR;
+  }
+  return EFI_SUCCESS;
+}
+
+/**
+  Sends the Prolific vendor initialisation sequence to the PL2303.
+
+  Replicates the startup and pipe-reset sequence performed by the Linux
+  pl2303 driver for non-HXN, non-legacy devices (pl2303_startup +
+  pl2303_open):
+
+    pl2303_vendor_read (0x8484)
+    pl2303_vendor_write(0x0404, 0)
+    pl2303_vendor_read (0x8484)
+    pl2303_vendor_read (0x8383)
+    pl2303_vendor_read (0x8484)
+    pl2303_vendor_write(0x0404, 1)
+    pl2303_vendor_read (0x8484)
+    pl2303_vendor_read (0x8383)
+    pl2303_vendor_write(0x0000, 1)   // reg 0  = 1
+    pl2303_vendor_write(0x0001, 0)   // reg 1  = 0
+    pl2303_vendor_write(0x0002, 0x44)// reg 2  = 0x44 (non-legacy config)
+    pl2303_vendor_write(0x0008, 0)   // reset upstream pipe
+    pl2303_vendor_write(0x0009, 0)   // reset downstream pipe
 
   @param  UsbSerialDevice[in]  A pointer to the USB Serial device
 
-  @retval EFI_SUCCESS          The device was reset
-  @retval EFI_DEVICE_ERROR     The device could not be reset
+  @retval EFI_SUCCESS          The device was initialised
+  @retval EFI_DEVICE_ERROR     The device could not be initialised
 
 **/
 EFI_STATUS
@@ -1379,49 +1067,39 @@ ResetInternal (
   IN USB_SER_DEV  *UsbSerialDevice
   )
 {
-  EFI_STATUS              Status;
-  EFI_USB_DEVICE_REQUEST  DevReq;
-  UINT8                   ConfigurationValue;
-  UINT32                  ReturnValue;
+  EFI_USB_IO_PROTOCOL  *UsbIo;
 
-  DevReq.Request     = FTDI_COMMAND_RESET_PORT;
-  DevReq.RequestType = USB_REQ_TYPE_VENDOR;
-  DevReq.Value       = RESET_PORT_PURGE_RX;
-  DevReq.Index       = FTDI_PORT_IDENTIFIER;
-  DevReq.Length      = 0; //indicates that there is not data phase in this request
+  UsbIo = UsbSerialDevice->UsbIo;
 
-  Status = UsbSerialDevice->UsbIo->UsbControlTransfer (
-                                     UsbSerialDevice->UsbIo,
-                                     &DevReq,
-                                     EfiUsbDataIn,
-                                     WDR_TIMEOUT,
-                                     &ConfigurationValue,
-                                     1,
-                                     &ReturnValue
-                                     );
-  if (EFI_ERROR (Status)) {
-    return EFI_DEVICE_ERROR;
-  }
+  //
+  // Startup sequence: alternating reads/writes that advance the device's
+  // internal state machine (mirrors pl2303_startup in Linux pl2303.c).
+  //
+  if (EFI_ERROR (VendorRead  (UsbIo, 0x8484))) { return EFI_DEVICE_ERROR; }
+  if (EFI_ERROR (VendorWrite (UsbIo, 0x0404, 0))) { return EFI_DEVICE_ERROR; }
+  if (EFI_ERROR (VendorRead  (UsbIo, 0x8484))) { return EFI_DEVICE_ERROR; }
+  if (EFI_ERROR (VendorRead  (UsbIo, 0x8383))) { return EFI_DEVICE_ERROR; }
+  if (EFI_ERROR (VendorRead  (UsbIo, 0x8484))) { return EFI_DEVICE_ERROR; }
+  if (EFI_ERROR (VendorWrite (UsbIo, 0x0404, 1))) { return EFI_DEVICE_ERROR; }
+  if (EFI_ERROR (VendorRead  (UsbIo, 0x8484))) { return EFI_DEVICE_ERROR; }
+  if (EFI_ERROR (VendorRead  (UsbIo, 0x8383))) { return EFI_DEVICE_ERROR; }
 
-  DevReq.Request     = FTDI_COMMAND_RESET_PORT;
-  DevReq.RequestType = USB_REQ_TYPE_VENDOR;
-  DevReq.Value       = RESET_PORT_PURGE_TX;
-  DevReq.Index       = FTDI_PORT_IDENTIFIER;
-  DevReq.Length      = 0; //indicates that there is no data phase in this request
+  //
+  // Register initialisation: set regs 0, 1, 2 to operational defaults
+  // (mirrors pl2303_vendor_write(0/1/2) at end of pl2303_startup).
+  //
+  if (EFI_ERROR (VendorWrite (UsbIo, PL2303_REG_FLOW_CTRL,  0x0001))) { return EFI_DEVICE_ERROR; }
+  if (EFI_ERROR (VendorWrite (UsbIo, PL2303_REG_MODEM_CTRL, 0x0000))) { return EFI_DEVICE_ERROR; }
+  if (EFI_ERROR (VendorWrite (UsbIo, PL2303_REG_CONFIG, PL2303_CONFIG_INIT))) { return EFI_DEVICE_ERROR; }
 
-  Status = UsbSerialDevice->UsbIo->UsbControlTransfer (
-                                     UsbSerialDevice->UsbIo,
-                                     &DevReq,
-                                     EfiUsbDataIn,
-                                     WDR_TIMEOUT,
-                                     &ConfigurationValue,
-                                     1,
-                                     &ReturnValue
-                                     );
-  if (EFI_ERROR (Status)) {
-    return EFI_DEVICE_ERROR;
-  }
-  return Status;
+  //
+  // Pipe reset: flush upstream and downstream data pipes
+  // (mirrors pl2303_vendor_write(8/9) in pl2303_open for non-legacy HX+).
+  //
+  if (EFI_ERROR (VendorWrite (UsbIo, 0x0008, 0))) { return EFI_DEVICE_ERROR; }
+  if (EFI_ERROR (VendorWrite (UsbIo, 0x0009, 0))) { return EFI_DEVICE_ERROR; }
+
+  return EFI_SUCCESS;
 }
 
 /**
@@ -1438,7 +1116,7 @@ ResetInternal (
 **/
 EFI_STATUS
 EFIAPI
-FtdiUsbSerialEntryPoint (
+Pl2303UsbSerialEntryPoint (
   IN EFI_HANDLE        ImageHandle,
   IN EFI_SYSTEM_TABLE  *SystemTable
   )
@@ -1458,7 +1136,7 @@ FtdiUsbSerialEntryPoint (
 }
 
 /**
-  Unload function for the Usb Serial Driver.
+  Unload function for the USB Serial Driver.
 
   @param  ImageHandle[in]    The allocated handle for the EFI image
 
@@ -1466,7 +1144,7 @@ FtdiUsbSerialEntryPoint (
 **/
 EFI_STATUS
 EFIAPI
-FtdiUsbSerialUnload (
+Pl2303UsbSerialUnload (
   IN EFI_HANDLE  ImageHandle
   )
 {
@@ -1668,17 +1346,17 @@ Error:
 /**
   Starts the USB Serial device with this driver.
 
-  This function produces initializes the USB Serial device and
-  produces the Serial IO Protocol.
+  This function initialises the USB Serial device and produces the Serial IO
+  Protocol.
 
   @param  This[in]                   The USB Serial driver binding instance.
   @param  Controller[in]             Handle of device to bind driver to.
   @param  RemainingDevicePath[in]    Optional parameter use to pick a specific
                                      child device to start.
 
-  @retval EFI_SUCCESS                The controller is controlled by the usb USB
+  @retval EFI_SUCCESS                The controller is controlled by the USB
                                      Serial driver.
-  @retval EFI_UNSUPPORTED            No interrupt endpoint can be found.
+  @retval EFI_UNSUPPORTED            No suitable bulk endpoints were found.
   @retval Other                      This controller cannot be started.
 
 **/
@@ -1770,8 +1448,6 @@ UsbSerialDriverBindingStart (
                         Controller,
                         EFI_OPEN_PROTOCOL_GET_PROTOCOL
                         );
-        if (EFI_ERROR (Status)) {
-        }
         if (!EFI_ERROR (Status)) {
           Uart = (UART_DEVICE_PATH *) RemainingDevicePath;
           Status = SerialIo->SetAttributes (
@@ -1798,8 +1474,8 @@ UsbSerialDriverBindingStart (
               //
               // Clear bits that are not allowed to be passed to SetControl
               //
-              Control &= (EFI_SERIAL_REQUEST_TO_SEND | 
-                          EFI_SERIAL_DATA_TERMINAL_READY |
+              Control &= (EFI_SERIAL_REQUEST_TO_SEND          |
+                          EFI_SERIAL_DATA_TERMINAL_READY      |
                           EFI_SERIAL_HARDWARE_LOOPBACK_ENABLE |
                           EFI_SERIAL_SOFTWARE_LOOPBACK_ENABLE |
                           EFI_SERIAL_HARDWARE_FLOW_CONTROL_ENABLE);
@@ -1833,10 +1509,11 @@ UsbSerialDriverBindingStart (
   EndpointNumber = UsbSerialDevice->InterfaceDescriptor.NumEndpoints;
 
   //
-  // Traverse endpoints to find the IN and OUT endpoints that will send and
-  // receive data.
+  // Traverse endpoints to find the bulk IN and bulk OUT endpoints for data
+  // transfer.  The PL2303 also exposes an interrupt IN endpoint for modem
+  // status; that endpoint is identified by type and skipped here.
   //
-  FoundIn = FALSE;
+  FoundIn  = FALSE;
   FoundOut = FALSE;
   for (Index = 0; Index < EndpointNumber; Index++) {
 
@@ -1849,51 +1526,60 @@ UsbSerialDriverBindingStart (
       return Status;
     }
 
-    if (EndpointDescriptor.EndpointAddress == FTDI_ENDPOINT_ADDRESS_OUT) {
-      //
-      // Set the Out endpoint device
-      //
-      CopyMem (
-        &UsbSerialDevice->OutEndpointDescriptor,
-        &EndpointDescriptor,
-        sizeof(EndpointDescriptor)
-        );
-      FoundOut = TRUE;
+    //
+    // Only consider bulk endpoints
+    //
+    if ((EndpointDescriptor.Attributes & USB_ENDPOINT_TYPE_MASK) != USB_ENDPOINT_BULK) {
+      continue;
     }
 
-    if (EndpointDescriptor.EndpointAddress == FTDI_ENDPOINT_ADDRESS_IN) {
+    if ((EndpointDescriptor.EndpointAddress & USB_ENDPOINT_DIR_IN) != 0) {
       //
-      // Set the In endpoint device
+      // Bulk IN endpoint
       //
-      CopyMem (
-        &UsbSerialDevice->InEndpointDescriptor,
-        &EndpointDescriptor,
-        sizeof(EndpointDescriptor)
-        );
-      FoundIn = TRUE;
+      if (!FoundIn) {
+        CopyMem (
+          &UsbSerialDevice->InEndpointDescriptor,
+          &EndpointDescriptor,
+          sizeof (EndpointDescriptor)
+          );
+        FoundIn = TRUE;
+      }
+    } else {
+      //
+      // Bulk OUT endpoint
+      //
+      if (!FoundOut) {
+        CopyMem (
+          &UsbSerialDevice->OutEndpointDescriptor,
+          &EndpointDescriptor,
+          sizeof (EndpointDescriptor)
+          );
+        FoundOut = TRUE;
+      }
     }
   }
 
   if (!FoundIn || !FoundOut) {
     //
-    // No interrupt endpoint found, then return unsupported.
+    // No suitable bulk endpoints found; return unsupported.
     //
     Status = EFI_UNSUPPORTED;
     goto ErrorExit;
   }
+
   //
-  // set the initial values of UsbSerialDevice->LastSettings to the default
-  // values
+  // Set the initial values of UsbSerialDevice->LastSettings to the defaults
   //
   UsbSerialDevice->LastSettings.BaudRate         = 115200;
   UsbSerialDevice->LastSettings.DataBits         = 8;
   UsbSerialDevice->LastSettings.Parity           = NoParity;
-  UsbSerialDevice->LastSettings.ReceiveFifoDepth = FTDI_MAX_RECEIVE_FIFO_DEPTH;
+  UsbSerialDevice->LastSettings.ReceiveFifoDepth = PL2303_MAX_RECEIVE_FIFO_DEPTH;
   UsbSerialDevice->LastSettings.StopBits         = OneStopBit;
-  UsbSerialDevice->LastSettings.Timeout          = FTDI_TIMEOUT;
+  UsbSerialDevice->LastSettings.Timeout          = PL2303_TIMEOUT;
 
   //
-  // set the initial values of UsbSerialDevice->ControlValues
+  // Set the initial values of UsbSerialDevice->ControlValues
   //
   UsbSerialDevice->ControlValues.DtrState            = FALSE;
   UsbSerialDevice->ControlValues.RtsState            = FALSE;
@@ -1902,7 +1588,7 @@ UsbSerialDriverBindingStart (
   UsbSerialDevice->ControlValues.SoftwareLoopBack    = FALSE;
 
   //
-  // set the values of UsbSerialDevice->UartDevicePath
+  // Set the values of UsbSerialDevice->UartDevicePath
   //
   UsbSerialDevice->UartDevicePath.Header.Type    = MESSAGING_DEVICE_PATH;
   UsbSerialDevice->UartDevicePath.Header.SubType = MSG_UART_DP;
@@ -1910,7 +1596,8 @@ UsbSerialDriverBindingStart (
   UsbSerialDevice->UartDevicePath.Header.Length[1] = (UINT8) ((sizeof (UART_DEVICE_PATH)) >> 8);
 
   //
-  // set the values of UsbSerialDevice->FlowControlDevicePath
+  // Set the values of UsbSerialDevice->FlowControlDevicePath
+  //
   UsbSerialDevice->FlowControlDevicePath.Header.Type = MESSAGING_DEVICE_PATH;
   UsbSerialDevice->FlowControlDevicePath.Header.SubType = MSG_VENDOR_DP;
   UsbSerialDevice->FlowControlDevicePath.Header.Length[0] = (UINT8) (sizeof (UART_FLOW_CONTROL_DEVICE_PATH));
@@ -1918,11 +1605,11 @@ UsbSerialDriverBindingStart (
   UsbSerialDevice->FlowControlDevicePath.FlowControlMap = 0;
 
   Status = SetAttributesInternal (
-             UsbSerialDevice, 
+             UsbSerialDevice,
              UsbSerialDevice->LastSettings.BaudRate,
-             UsbSerialDevice->LastSettings.ReceiveFifoDepth, 
+             UsbSerialDevice->LastSettings.ReceiveFifoDepth,
              UsbSerialDevice->LastSettings.Timeout,
-             UsbSerialDevice->LastSettings.Parity, 
+             UsbSerialDevice->LastSettings.Parity,
              UsbSerialDevice->LastSettings.DataBits,
              UsbSerialDevice->LastSettings.StopBits
              );
@@ -1970,7 +1657,7 @@ UsbSerialDriverBindingStart (
 
   //
   // Initialize data buffer pointers.
-  // Head==Tail = true means buffer is empty.
+  // Head==Tail means buffer is empty.
   //
   UsbSerialDevice->DataBufferHead = 0;
   UsbSerialDevice->DataBufferTail = 0;
@@ -1980,14 +1667,14 @@ UsbSerialDriverBindingStart (
     "eng",
     gUsbSerialComponentName.SupportedLanguages,
     &UsbSerialDevice->ControllerNameTable,
-    L"FTDI USB Serial Adapter",
+    L"Prolific PL2303 USB Serial Adapter",
     TRUE
     );
   AddUnicodeString2 (
     "en",
     gUsbSerialComponentName2.SupportedLanguages,
     &UsbSerialDevice->ControllerNameTable,
-    L"FTDI USB Serial Adapter",
+    L"Prolific PL2303 USB Serial Adapter",
     FALSE
     );
 
@@ -2006,8 +1693,7 @@ UsbSerialDriverBindingStart (
          &(UsbSerialDevice->PollingLoop)
          );
   //
-  // add code to set trigger time based on baud rate
-  // setting to 0.5s for now
+  // Set polling interval to 0.5s
   //
   gBS->SetTimer (
          UsbSerialDevice->PollingLoop,
@@ -2016,8 +1702,8 @@ UsbSerialDriverBindingStart (
          );
 
   //
-  // Check if the remaining device path is null. If it is not null change the settings
-  // of the device to match those on the device path
+  // If the remaining device path is not null, change the settings of the
+  // device to match those on the device path
   //
   if (RemainingDevicePath != NULL) {
     CopyMem (
@@ -2122,15 +1808,13 @@ ErrorExit1:
   @param  This[in]                   The USB Serial driver binding protocol.
   @param  Controller[in]             The controller to release.
   @param  NumberOfChildren[in]       The number of handles in ChildHandleBuffer.
-  @param  ChildHandleBuffer[in]      The array of child handle.
+  @param  ChildHandleBuffer[in]      The array of child handles.
 
   @retval EFI_SUCCESS                The device was stopped.
   @retval EFI_UNSUPPORTED            Serial IO Protocol is not installed on
                                      Controller.
-  @retval EFI_DEVICE_ERROR           The device could not be stopped due to a
-                                     device error.
-  @retval Others                     Fail to uninstall protocols attached on the
-                                     device.
+  @retval EFI_DEVICE_ERROR           The device could not be stopped.
+  @retval Others                     Failed to uninstall protocols.
 
 **/
 EFI_STATUS
@@ -2173,7 +1857,7 @@ UsbSerialDriverBindingStop (
 
   AllChildrenStopped = TRUE;
 
-  for (Index = 0; Index < NumberOfChildren ;Index++) {
+  for (Index = 0; Index < NumberOfChildren; Index++) {
     Status = gBS->OpenProtocol (
                     ChildHandleBuffer[Index],
                     &gEfiSerialIoProtocolGuid,
@@ -2182,7 +1866,7 @@ UsbSerialDriverBindingStop (
                     Controller,
                     EFI_OPEN_PROTOCOL_GET_PROTOCOL
                     );
-    if (Status == EFI_SUCCESS) {//!EFI_ERROR (Status)) {
+    if (Status == EFI_SUCCESS) {
       UsbSerialDevice = USB_SER_DEV_FROM_THIS (SerialIo);
       Status = gBS->CloseProtocol (
                       Controller,
@@ -2286,11 +1970,11 @@ SetControlBits (
   EFI_STATUS    Status;
   USB_SER_DEV   *UsbSerialDevice;
   CONTROL_BITS  ControlBits;
-  
+
   UsbSerialDevice = USB_SER_DEV_FROM_THIS (This);
-  
+
   //
-  // check for invalid control parameters 
+  // Check for invalid control parameters
   //
   if ((Control & (~(EFI_SERIAL_REQUEST_TO_SEND          |
                     EFI_SERIAL_DATA_TERMINAL_READY      |
@@ -2301,14 +1985,12 @@ SetControlBits (
   }
 
   //
-  // check the control parameters and set the correct setting for
-  // the paramerts of ControlBits
-  // both loopback enables are always set to FALSE
+  // Both loopback enables are always set to FALSE
   //
   ControlBits.HardwareLoopBack = FALSE;
   ControlBits.SoftwareLoopBack = FALSE;
   //
-  // check for hardware flow control
+  // Check for hardware flow control
   //
   if ((Control & EFI_SERIAL_HARDWARE_FLOW_CONTROL_ENABLE) == EFI_SERIAL_HARDWARE_FLOW_CONTROL_ENABLE) {
     ControlBits.HardwareFlowControl = TRUE;
@@ -2316,7 +1998,7 @@ SetControlBits (
     ControlBits.HardwareFlowControl = FALSE;
   }
   //
-  // check for DTR enabled
+  // Check for DTR enabled
   //
   if ((Control & EFI_SERIAL_DATA_TERMINAL_READY) == EFI_SERIAL_DATA_TERMINAL_READY) {
     ControlBits.DtrState = TRUE;
@@ -2324,7 +2006,7 @@ SetControlBits (
     ControlBits.DtrState = FALSE;
   }
   //
-  // check for RTS enabled
+  // Check for RTS enabled
   //
   if ((Control & EFI_SERIAL_REQUEST_TO_SEND) == EFI_SERIAL_REQUEST_TO_SEND) {
     ControlBits.RtsState = TRUE;
@@ -2333,7 +2015,7 @@ SetControlBits (
   }
 
   //
-  // set the control values with a call to SetControlBitsInternal()
+  // Set the control values with a call to SetControlBitsInternal()
   //
   Status = SetControlBitsInternal (UsbSerialDevice, &ControlBits);
 
@@ -2341,19 +2023,18 @@ SetControlBits (
 }
 
 /**
-  calls SetAttributesInternal() to set the baud rate, receive FIFO depth,
-  transmit/receive time out, parity, data buts, and stop bits on a serial
-  device.
+  Calls SetAttributesInternal() to set the baud rate, receive FIFO depth,
+  transmit/receive timeout, parity, data bits, and stop bits on a serial device.
 
   @param  This[in]             Protocol instance pointer.
   @param  BaudRate[in]         The requested baud rate. A BaudRate value of 0
                                will use the device's default interface speed.
-  @param  ReveiveFifoDepth[in] The requested depth of the FIFO on the receive
+  @param  ReceiveFifoDepth[in] The requested depth of the FIFO on the receive
                                side of the serial interface. A ReceiveFifoDepth
                                value of 0 will use the device's default FIFO
                                depth.
   @param  Timeout[in]          The requested time out for a single character in
-                               microseconds.This timeout applies to both the
+                               microseconds. This timeout applies to both the
                                transmit and receive side of the interface. A
                                Timeout value of 0 will use the device's default
                                time out value.
@@ -2361,14 +2042,14 @@ SetControlBits (
                                A Parity value of DefaultParity will use the
                                device's default parity value.
   @param  DataBits[in]         The number of data bits to use on the serial
-                               device. A DataBit vaule of 0 will use the
+                               device. A DataBits value of 0 will use the
                                device's default data bit setting.
   @param  StopBits[in]         The number of stop bits to use on this serial
                                device. A StopBits value of DefaultStopBits will
                                use the device's default number of stop bits.
 
   @retval EFI_SUCCESS          The attributes were set
-  @retval EFI_DEVICE_ERROR     The attributes were not able to be
+  @retval EFI_DEVICE_ERROR     The attributes were not able to be set
 
 **/
 EFI_STATUS
@@ -2450,7 +2131,7 @@ GetControlBits (
 
   @retval EFI_SUCCESS                The data was read.
   @retval EFI_DEVICE_ERROR           The device reported an error.
-  @retval EFI_TIMEOUT                The data write was stopped due to a timeout.
+  @retval EFI_TIMEOUT                The data read was stopped due to a timeout.
 
 **/
 EFI_STATUS
@@ -2495,7 +2176,7 @@ ReadSerialIo (
 
   //
   // If we haven't filled the caller's buffer using data that we already had on
-  // hand We need to generate an additional USB request to try and fill the
+  // hand, we need to generate an additional USB request to try and fill the
   // caller's buffer
   //
   if (Index != *BufferSize) {
@@ -2564,7 +2245,7 @@ WriteSerialIo (
              EfiUsbDataOut,
              Buffer,
              BufferSize,
-             FTDI_TIMEOUT
+             PL2303_TIMEOUT
              );
 
   gBS->RestoreTPL (Tpl);

@@ -15,6 +15,6 @@
 
 [Defines]
   DEC_SPECIFICATION              = 0x00010005
-  PACKAGE_NAME                   = FtdiUsbSerialDxePkg
-  PACKAGE_GUID                   = AA3865E8-7F30-4f59-8696-99F560101852
+  PACKAGE_NAME                   = Pl2303UsbSerialDxePkg
+  PACKAGE_GUID                   = 5C2A9D4E-8B63-4F77-A103-6E38B5D20F71
   PACKAGE_VERSION                = 0.1
